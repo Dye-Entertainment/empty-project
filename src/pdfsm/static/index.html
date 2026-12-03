@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PDF split &amp; merge</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --accent: #2f6fde; --bg: #f6f7f9; --line: #d8dbe0; font-family: system-ui, sans-serif; }
+  body { margin: 0; background: var(--bg); color: #1d1f23; }
+  main { max-width: 760px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.4rem; margin: 0 0 1rem; }
+  .tabs button { border: 1px solid var(--line); background: #fff; padding: .5rem 1.2rem; cursor: pointer; font-size: 1rem; }
+  .tabs button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+  section { background: #fff; border: 1px solid var(--line); padding: 1.2rem; margin-top: -1px; }
+  section[hidden] { display: none; }
+  .drop { border: 2px dashed var(--line); padding: 1.2rem; text-align: center; color: #666; cursor: pointer; border-radius: 6px; }
+  .drop.over { border-color: var(--accent); background: #eef3fd; }
+  table { width: 100%; border-collapse: collapse; margin: 1rem 0; }
+  td { padding: .35rem .3rem; border-bottom: 1px solid #eee; vertical-align: middle; }
+  td.name { word-break: break-all; }
+  td.small { color: #777; white-space: nowrap; }
+  input[type=text], input[type=number] { padding: .35rem; border: 1px solid var(--line); border-radius: 4px; }
+  input.pages { width: 9rem; }
+  .icon { border: 1px solid var(--line); background: #fff; cursor: pointer; padding: .2rem .5rem; border-radius: 4px; }
+  .go { background: var(--accent); color: #fff; border: 0; padding: .6rem 1.4rem; font-size: 1rem; border-radius: 4px; cursor: pointer; }
+  .go:disabled { opacity: .5; cursor: default; }
+  .msg { margin-top: .8rem; min-height: 1.2em; }
+  .msg.err { color: #b3261e; }
+  .hint { color: #666; font-size: .88rem; }
+  label.opt { display: block; margin: .4rem 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>PDF split &amp; merge</h1>
+  <div class="tabs">
+    <button id="tab-merge" class="on">Merge</button><button id="tab-split">Split</button>
+  </div>
+
+  <section id="merge">
+    <div class="drop" id="merge-drop">Drop PDFs here or click to choose (you can add more later)</div>
+    <input type="file" id="merge-input" accept="application/pdf,.pdf" multiple hidden>
+    <table id="merge-list"></table>
+    <p class="hint">Pages: leave empty for all, or e.g. <code>1-3,5,8-</code> &middot; <code>end</code> = last page &middot; <code>5-1</code> = reversed.
+      Add the same file twice to reuse it. Use ↑ ↓ to change order.</p>
+    <button class="go" id="merge-go" disabled>Merge &amp; download</button>
+    <div class="msg" id="merge-msg"></div>
+  </section>
+
+  <section id="split" hidden>
+    <div class="drop" id="split-drop">Drop a PDF here or click to choose</div>
+    <input type="file" id="split-input" accept="application/pdf,.pdf" hidden>
+    <p id="split-file" class="hint"></p>
+    <label class="opt"><input type="radio" name="mode" value="each" checked> One file per page</label>
+    <label class="opt"><input type="radio" name="mode" value="every"> Every <input type="number" id="split-every" min="1" value="2" style="width:4rem"> pages</label>
+    <label class="opt"><input type="radio" name="mode" value="ranges"> Custom ranges:
+      <input type="text" id="split-ranges" placeholder="1-3; 4-10; 11-" style="width:16rem"></label>
+    <p class="hint">Custom ranges: one output file per <code>;</code>-separated group, each group uses the page syntax above (e.g. <code>1,3,5; 2,4</code>).</p>
+    <button class="go" id="split-go" disabled>Split &amp; download ZIP</button>
+    <div class="msg" id="split-msg"></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+
+// ---- helpers ---------------------------------------------------------------
+function b64(buf) {
+  const bytes = new Uint8Array(buf); let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+async function readFile(file) { return b64(await file.arrayBuffer()); }
+async function api(path, payload) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+  if (!r.ok) { let e = r.statusText; try { e = (await r.json()).error; } catch (_) {} throw new Error(e); }
+  return r;
+}
+async function download(resp, fallback) {
+  const cd = resp.headers.get("Content-Disposition") || "";
+  const m = cd.match(/filename="([^"]+)"/);
+  const url = URL.createObjectURL(await resp.blob());
+  const a = Object.assign(document.createElement("a"), { href: url, download: m ? m[1] : fallback });
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+function say(id, text, err) { const el = $(id); el.textContent = text; el.className = "msg" + (err ? " err" : ""); }
+function dropZone(zone, input, onFiles) {
+  zone.onclick = () => input.click();
+  input.onchange = () => { onFiles([...input.files]); input.value = ""; };
+  zone.ondragover = e => { e.preventDefault(); zone.classList.add("over"); };
+  zone.ondragleave = () => zone.classList.remove("over");
+  zone.ondrop = e => { e.preventDefault(); zone.classList.remove("over"); onFiles([...e.dataTransfer.files]); };
+}
+const isPdf = f => /\.pdf$/i.test(f.name) || f.type === "application/pdf";
+
+// ---- tabs ------------------------------------------------------------------
+for (const t of ["merge", "split"]) {
+  $("tab-" + t).onclick = () => {
+    for (const u of ["merge", "split"]) { $(u).hidden = u !== t; $("tab-" + u).classList.toggle("on", u === t); }
+  };
+}
+
+// ---- merge -----------------------------------------------------------------
+let mergeItems = [];  // {name, data, pages, count}
+function renderMerge() {
+  const tb = $("merge-list"); tb.innerHTML = "";
+  mergeItems.forEach((it, i) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td class="small">${i + 1}.</td><td class="name"></td><td class="small">${it.count} p.</td>
+      <td><input type="text" class="pages" placeholder="all pages"></td>
+      <td style="white-space:nowrap"><button class="icon" title="Move up">↑</button> <button class="icon" title="Move down">↓</button>
+      <button class="icon" title="Add again">⧉</button> <button class="icon" title="Remove">✕</button></td>`;
+    tr.querySelector(".name").textContent = it.name;
+    const inp = tr.querySelector("input"); inp.value = it.pages; inp.oninput = () => { it.pages = inp.value; };
+    const [up, down, dup, rm] = tr.querySelectorAll("button");
+    up.onclick = () => { if (i > 0) { [mergeItems[i - 1], mergeItems[i]] = [mergeItems[i], mergeItems[i - 1]]; renderMerge(); } };
+    down.onclick = () => { if (i < mergeItems.length - 1) { [mergeItems[i + 1], mergeItems[i]] = [mergeItems[i], mergeItems[i + 1]]; renderMerge(); } };
+    dup.onclick = () => { mergeItems.splice(i + 1, 0, { ...it, pages: "" }); renderMerge(); };
+    rm.onclick = () => { mergeItems.splice(i, 1); renderMerge(); };
+    tb.appendChild(tr);
+  });
+  $("merge-go").disabled = mergeItems.length === 0;
+}
+async function addMergeFiles(files) {
+  say("merge-msg", "");
+  for (const f of files) {
+    if (!isPdf(f)) { say("merge-msg", `${f.name} is not a PDF`, true); continue; }
+    try {
+      const data = await readFile(f);
+      const info = await (await api("/api/info", { data })).json();
+      mergeItems.push({ name: f.name, data, pages: "", count: info.pages });
+    } catch (e) { say("merge-msg", `${f.name}: ${e.message}`, true); }
+  }
+  renderMerge();
+}
+dropZone($("merge-drop"), $("merge-input"), addMergeFiles);
+$("merge-go").onclick = async () => {
+  $("merge-go").disabled = true; say("merge-msg", "Merging…");
+  try {
+    const r = await api("/api/merge", { items: mergeItems.map(it => ({ data: it.data, pages: it.pages })) });
+    await download(r, "merged.pdf"); say("merge-msg", "Done — merged.pdf downloaded.");
+  } catch (e) { say("merge-msg", e.message, true); }
+  $("merge-go").disabled = mergeItems.length === 0;
+};
+
+// ---- split -----------------------------------------------------------------
+let splitFile = null;  // {name, data, count}
+dropZone($("split-drop"), $("split-input"), async files => {
+  say("split-msg", "");
+  const f = files[0]; if (!f) return;
+  if (!isPdf(f)) return say("split-msg", `${f.name} is not a PDF`, true);
+  try {
+    const data = await readFile(f);
+    const info = await (await api("/api/info", { data })).json();
+    splitFile = { name: f.name, data, count: info.pages };
+    $("split-file").textContent = `${f.name} — ${info.pages} pages`;
+    $("split-go").disabled = false;
+  } catch (e) { say("split-msg", `${f.name}: ${e.message}`, true); }
+});
+$("split-every").onfocus = () => { document.querySelector('input[value=every]').checked = true; };
+$("split-ranges").onfocus = () => { document.querySelector('input[value=ranges]').checked = true; };
+$("split-go").onclick = async () => {
+  const mode = document.querySelector("input[name=mode]:checked").value;
+  $("split-go").disabled = true; say("split-msg", "Splitting…");
+  try {
+    const r = await api("/api/split", {
+      name: splitFile.name, data: splitFile.data, mode,
+      every: $("split-every").value, ranges: $("split-ranges").value.split(";"),
+    });
+    await download(r, "split.zip"); say("split-msg", "Done — ZIP downloaded.");
+  } catch (e) { say("split-msg", e.message, true); }
+  $("split-go").disabled = !splitFile;
+};
+</script>
+</body>
+</html>
